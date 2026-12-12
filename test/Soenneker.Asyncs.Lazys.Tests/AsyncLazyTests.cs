@@ -9,6 +9,54 @@ namespace Soenneker.Asyncs.Lazys.Tests;
 public sealed class AsyncLazyTests
 {
     [Test]
+    public async Task RecursiveFactoryFailsWithoutRecursingIndefinitely()
+    {
+        AsyncLazy<int>? lazy = null;
+        lazy = new AsyncLazy<int>(() => lazy!.GetTask());
+        Func<Task> invoke = () => lazy.GetTask();
+        await invoke.Should().ThrowAsync<InvalidOperationException>();
+    }
+
+    [Test]
+    public async Task NullTaskIsCachedAsFactoryFailure()
+    {
+        var lazy = new AsyncLazy<int>(() => (Task<int>)null!);
+        Func<Task> invoke = () => lazy.GetTask();
+        await invoke.Should().ThrowAsync<InvalidOperationException>();
+        lazy.IsValueCreated.Should().BeTrue();
+    }
+
+    [Test]
+    public async Task ResetDuringFactoryDoesNotRepublishOldTask(CancellationToken cancellationToken)
+    {
+        using var started = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int calls = 0;
+        var lazy = new AsyncLazy<int>(() =>
+        {
+            int call = Interlocked.Increment(ref calls);
+            started.Set();
+            if (!release.Wait(TimeSpan.FromSeconds(5), cancellationToken))
+                throw new TimeoutException();
+            return Task.FromResult(call);
+        });
+
+        Task<int> first = Task.Run(() => lazy.GetTask(cancellationToken), cancellationToken);
+        try
+        {
+            started.Wait(TimeSpan.FromSeconds(5), cancellationToken).Should().BeTrue();
+            lazy.Reset();
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        (await first).Should().Be(1);
+        (await lazy.GetTask(cancellationToken)).Should().Be(2);
+    }
+
+    [Test]
     public async ValueTask GetTask_WithTaskFactory_ReturnsValue(CancellationToken cancellationToken)
     {
         // Arrange

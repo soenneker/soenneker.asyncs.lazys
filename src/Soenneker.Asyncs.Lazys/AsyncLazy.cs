@@ -12,7 +12,8 @@ public sealed class AsyncLazy<T> : IAsyncLazy<T>
 
     private readonly Delegate _factory;
 
-    private Task<T>? _task;
+    // Null is empty, the gate marks a factory in progress, and a Task<T> is published.
+    private object? _state;
 
     public AsyncLazy(Func<Task<T>> factory) => _factory = factory ?? throw new ArgumentNullException(nameof(factory));
 
@@ -22,12 +23,12 @@ public sealed class AsyncLazy<T> : IAsyncLazy<T>
 
     public AsyncLazy(Func<CancellationToken, ValueTask<T>> factory) => _factory = factory ?? throw new ArgumentNullException(nameof(factory));
 
-    public bool IsValueCreated => Volatile.Read(ref _task) is not null;
+    public bool IsValueCreated => Volatile.Read(ref _state) is Task<T>;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Task<T> GetTask(CancellationToken cancellationToken = default)
     {
-        Task<T>? task = Volatile.Read(ref _task);
+        Task<T>? task = Volatile.Read(ref _state) as Task<T>;
         if (task is not null)
             return task;
 
@@ -37,7 +38,7 @@ public sealed class AsyncLazy<T> : IAsyncLazy<T>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private Task<T> SlowGetTask(CancellationToken cancellationToken)
     {
-        Task<T>? task = Volatile.Read(ref _task);
+        Task<T>? task = Volatile.Read(ref _state) as Task<T>;
         if (task is not null)
             return task;
 
@@ -45,12 +46,16 @@ public sealed class AsyncLazy<T> : IAsyncLazy<T>
 
         lock (_gate)
         {
-            task = _task;
-            if (task is not null)
-                return task;
+            object? state = Volatile.Read(ref _state);
+            if (state is Task<T> published)
+                return published;
+            if (ReferenceEquals(state, _gate))
+                throw new InvalidOperationException("The lazy factory cannot request its own task.");
 
-            task = CreateTask(cancellationToken);
-            Volatile.Write(ref _task, task);
+            Volatile.Write(ref _state, _gate);
+            task = CreateTask(cancellationToken) ?? Task.FromException<T>(new InvalidOperationException("The lazy factory returned a null task."));
+            // Reset may have cleared the marker while the synchronous part of the factory ran.
+            Interlocked.CompareExchange(ref _state, task, _gate);
             return task;
         }
     }
@@ -87,11 +92,11 @@ public sealed class AsyncLazy<T> : IAsyncLazy<T>
     public TaskAwaiter<T> GetAwaiter() => GetTask()
         .GetAwaiter();
 
-    public void Reset() => Volatile.Write(ref _task, null);
+    public void Reset() => Volatile.Write(ref _state, null);
 
     public bool TryGetCompletedSuccessfully(out T? value)
     {
-        Task<T>? task = Volatile.Read(ref _task);
+        Task<T>? task = Volatile.Read(ref _state) as Task<T>;
 
         if (task is null || !task.IsCompletedSuccessfully)
         {
